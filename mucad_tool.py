@@ -60,7 +60,13 @@ TARGETS = {
 # 'python ci/build.py pin SHA256SUMS.txt'. Empty until a release is pinned; a
 # release has every target or none, since it is published only once every
 # platform has built.
-CHECKSUMS = {}
+CHECKSUMS = {
+    "x86_64-unknown-linux-gnu": "6b9b18c2b530eb41eefe8807bd7f4b6274e8453a5c7090127dac161effe2bff9",
+    "aarch64-unknown-linux-gnu": "9c1086df0bb55f52f7732d5d0aa9c9e041a380a67ff96009ed2fefbddf7b69d4",
+    "x86_64-apple-darwin": "0fdc75f78c118fe83982618c1f38573f9ca2b6718303c7f77237a4f9ab1178da",
+    "aarch64-apple-darwin": "87fc0f2ed15a9ca39e4679c8868830dd323a0784b05988672d25b561d80b65be",
+    "x86_64-pc-windows-msvc": "5852037959674ea89291231dcd72a742ed190f6bc31a67ab9599b7bb0a661f6e",
+}
 
 MACHINES = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
 

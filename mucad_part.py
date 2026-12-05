@@ -47,7 +47,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 # Raise with any change to what this produces -- here or in 'mucad_mesh.py' or
 # 'mucad_source.py' -- and with every move of the release 'mucad_tool.py' pins
 # (see PartCAD's 'code_version').
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 # What µcad says on its way that is no news about the model.
 _CHATTER = ("Installing µcad standard library", "Successfully installed µcad standard library", "Exported '")
