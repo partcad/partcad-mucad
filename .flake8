@@ -1,0 +1,5 @@
+[flake8]
+max-line-length = 120
+# black puts a space before the colon of a slice whose bounds are expressions.
+extend-ignore = E203
+extend-exclude = .cache,dist,work

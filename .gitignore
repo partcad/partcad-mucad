@@ -1,0 +1,12 @@
+# What the scripts download on first use (see mucad_tool.py).
+.cache/
+
+# What the release workflow's script builds and packs (see ci/build.py).
+dist/
+work/
+
+# What PartCAD and Python leave behind in a package they have worked in.
+.partcad
+__pycache__
+*.pyc
+.pytest_cache

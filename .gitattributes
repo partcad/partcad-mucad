@@ -1,0 +1,3 @@
+# LF everywhere, Windows included: the tests compare µcad sources and the
+# spellings written into them character by character.
+* text=auto eol=lf
