@@ -3,48 +3,64 @@
 #
 # Licensed under Apache License, Version 2.0.
 #
-"""Find µcad's command line tool, 'mucad', or build it.
+"""Fetch µcad's command line tool, 'mucad', as this repository builds it.
 
-µcad (https://mucad.org; its compiler AGPL-3.0, its standard library MIT) is a
-Rust program rather than a Python package, so pip cannot install it into a
-sandbox, and its project publishes no build of the command line tool -- only
-the desktop application -- so there is nothing to download either: the way to
-it is 'cargo install mucad'. In order of preference, the 'mucad' used is:
+µcad (https://mucad.org; AGPL-3.0-or-later) is a Rust program rather than a
+Python package, so pip cannot install it into a sandbox, and its project
+publishes no build of the command line tool -- only of the desktop
+application. So this repository builds one, for every platform PartCAD runs
+on, and publishes it as a release of its own: '.github/workflows/release.yml'
+runs 'ci/build.py', which builds each platform's program from one archive of
+µcad's source and every crate it needs, published beside the programs.
 
-  1. one on the PATH, or in cargo's own 'bin' directory ('$CARGO_HOME/bin',
-     '~/.cargo/bin', which a sandbox's PATH may not reach), *if* it is the
-     release this module pins;
-  2. the pinned release, built by an earlier part into this package's cache
-     directory;
-  3. the pinned release, built now with the machine's 'cargo' into that
-     directory -- once, which takes a few minutes, with the crate's own
-     'Cargo.lock' ('--locked'), so that every build of it is the same program.
-
-A copy on the PATH is held to the pin because the pin is what the parts are
-keyed by: 'mucad_part.py' raises its CACHE_VERSION with it, and another release
-on the PATH would make the same source into other geometry under the same key.
-
-The same file, run as a program, builds the pinned release and puts it into a
-directory, which is how an image would come to carry it:
-
-    python3 mucad_tool.py /usr/local/bin
+The 'mucad' run is always that build: the release this module pins,
+downloaded once into the package's cache directory, verified against the
+checksum below before it is unpacked, and kept there. A 'mucad' the machine
+has installed is never used, whatever its version -- the pinned build is what
+the parts are keyed by ('mucad_part.py' raises its CACHE_VERSION with it), and
+a program PartCAD did not choose would make the same source into other
+geometry under the same key.
 
 Runs inside the sandbox, so it uses nothing but the standard library.
 """
 
+import hashlib
 import os
 import platform
 import shutil
 import subprocess
-import sys
+import tarfile
 import tempfile
-
-# The crate, and the release of it this package is written against. Moving it
-# is a change to what every part is, and to mucad_part.CACHE_VERSION.
-CRATE = "mucad"
-VERSION = "0.7.0"
+import time
+import urllib.error
+import urllib.request
+import zipfile
 
 PROGRAM = "mucad"
+
+# The release of this repository the program comes from: µcad's version, and
+# which build of it this repository has published. Moving either is a change
+# to what every part is (see README.md, "Releasing").
+VERSION = "0.7.0"
+BUILD = 1
+REPOSITORY = "https://github.com/partcad/partcad-mucad"
+
+# (operating system, machine) -> the Rust target the release builds for it.
+# The release workflow builds exactly these; a test holds the two together.
+TARGETS = {
+    ("linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
+    ("darwin", "x86_64"): "x86_64-apple-darwin",
+    ("darwin", "aarch64"): "aarch64-apple-darwin",
+    ("windows", "x86_64"): "x86_64-pc-windows-msvc",
+}
+
+# The Rust target of each archive of the pinned release -> the archive's
+# SHA-256, as the release's 'SHA256SUMS.txt' lists it: written by
+# 'python ci/build.py pin SHA256SUMS.txt'. Empty until a release is pinned; a
+# release has every target or none, since it is published only once every
+# platform has built.
+CHECKSUMS = {}
 
 MACHINES = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
 
@@ -52,9 +68,24 @@ MACHINES = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64"
 # without the terminal colours they are otherwise drawn in, even into a pipe.
 QUIET_ENVIRONMENT = {"NO_COLOR": "1"}
 
+# How many times a download is tried, waiting twice as long after each failure.
+ATTEMPTS = 4
+FIRST_WAIT = 2
 
-class MissingProgram(RuntimeError):
-    """No 'mucad' of the pinned release is here, and none can be built."""
+
+def release(version=None, build=None):
+    """The tag of a release of this repository, the pinned one by default: 'mucad-0.7.0-1'."""
+    return "%s-%s-%d" % (PROGRAM, VERSION if version is None else version, BUILD if build is None else build)
+
+
+def asset(target, version=None, build=None):
+    """The name of the archive a release publishes for 'target'."""
+    return "%s-%s.%s" % (release(version, build), target, "zip" if "-windows-" in target else "tar.gz")
+
+
+def release_url(version=None, build=None):
+    """Where the archives of a release are downloaded from."""
+    return "%s/releases/download/%s/" % (REPOSITORY, release(version, build))
 
 
 def environment():
@@ -63,7 +94,7 @@ def environment():
 
 
 def host():
-    """This machine: ('linux', 'x86_64') and so on."""
+    """This machine as TARGETS spells it: ('linux', 'x86_64') and so on."""
     return platform.system().lower(), MACHINES.get(platform.machine().lower(), platform.machine().lower())
 
 
@@ -76,32 +107,37 @@ def default_cache_dir():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 
 
-def cargo_bin_directories():
-    """Where 'cargo install' puts programs: '$CARGO_HOME/bin', then '~/.cargo/bin'."""
-    directories = []
-    if os.environ.get("CARGO_HOME"):
-        directories.append(os.path.join(os.environ["CARGO_HOME"], "bin"))
-    home = os.path.expanduser("~")
-    if home and home != "~":
-        directories.append(os.path.join(home, ".cargo", "bin"))
-    return directories
+def available():
+    """The platforms the pinned release has a build for, as 'linux/x86_64' and so on."""
+    return ["%s/%s" % key for key, target in TARGETS.items() if target in CHECKSUMS]
 
 
-def _find(name):
-    """Every '<name>' on the PATH and in cargo's 'bin' directories, the PATH first, each once."""
-    found = []
-    on_path = shutil.which(name)
-    if on_path:
-        found.append(on_path)
-    for directory in cargo_bin_directories():
-        candidate = os.path.join(directory, name + _suffix())
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            found.append(candidate)
-    unique = []
-    for path in found:
-        if os.path.realpath(path) not in [os.path.realpath(p) for p in unique]:
-            unique.append(path)
-    return unique
+def _transient(error):
+    """Whether trying again could give a different answer: a server error or a dropped connection."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500 or error.code == 429
+    return isinstance(error, (urllib.error.URLError, ConnectionError, TimeoutError))
+
+
+def fetch(url, path):
+    """Download 'url' to 'path', trying again while the failure is one that passes."""
+    for attempt in range(ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=600) as response, open(path, "wb") as f:
+                shutil.copyfileobj(response, f)
+            return
+        except Exception as e:
+            if attempt == ATTEMPTS - 1 or not _transient(e):
+                raise
+            time.sleep(FIRST_WAIT * 2**attempt)
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def version_of(path):
@@ -116,135 +152,67 @@ def version_of(path):
     return words[1] if result.returncode == 0 and len(words) >= 2 and words[0] == PROGRAM else None
 
 
-def build_root(cache_dir):
-    """The directory the pinned release is built into, in 'cache_dir', for this machine."""
+def _unpack(archive, directory):
+    if archive.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(directory)
+    else:
+        with tarfile.open(archive) as t:
+            if hasattr(tarfile, "data_filter"):
+                t.extractall(directory, filter="data")
+            else:
+                t.extractall(directory)
+
+
+def executable(cache_dir=None):
+    """The path of the pinned build of 'mucad', downloaded into 'cache_dir' if it is not there yet."""
     system, machine = host()
-    return os.path.join(cache_dir, "mucad", VERSION, "%s-%s" % (system, machine))
+    target = TARGETS.get((system, machine))
+    if target not in CHECKSUMS:
+        raise RuntimeError(
+            "partcad-mucad publishes no build of µcad %s for %s/%s; it has builds for %s"
+            % (VERSION, system, machine, ", ".join(available()) or "no platform yet")
+        )
+    name = asset(target)
+    program = PROGRAM + _suffix()
+    directory = os.path.join(cache_dir or default_cache_dir(), PROGRAM, release(), target)
+    exe = os.path.join(directory, program)
+    if os.path.isfile(exe):
+        return exe
 
+    os.makedirs(os.path.dirname(directory), exist_ok=True)
+    # Unpacked beside the target and moved into place in one rename, so that
+    # two parts built at once never see half a download: the loser of the
+    # race finds the winner's copy and uses that.
+    staging = tempfile.mkdtemp(prefix=".download-", dir=os.path.dirname(directory))
+    try:
+        archive = os.path.join(staging, name)
+        fetch(release_url() + name, archive)
+        if _sha256(archive) != CHECKSUMS[target]:
+            raise RuntimeError("%s does not match its published checksum; refusing to run it" % name)
 
-def _built(root):
-    return os.path.join(root, "bin", PROGRAM + _suffix())
-
-
-def install_hint():
-    """What a person does to give this package its program."""
-    return (
-        "install µcad %s's command line tool with 'cargo install %s --version %s --locked' "
-        "(Rust, and so cargo, from https://rustup.rs)" % (VERSION, CRATE, VERSION)
-    )
-
-
-def executable(cache_dir=None, build=True):
-    """The path of a 'mucad' of the pinned release to run, building it if need be and 'build' allows."""
-    for candidate in _find(PROGRAM):
-        if version_of(candidate) == VERSION:
-            return candidate
-    root = build_root(cache_dir or default_cache_dir())
-    if os.path.isfile(_built(root)) and version_of(_built(root)) == VERSION:
-        return _built(root)
-    if not build:
-        raise MissingProgram("µcad %s is not installed: %s" % (VERSION, install_hint()))
-    return compile_into(root)
-
-
-class _Lock:
-    """An exclusive lock on a file, held across processes, so that two parts never build µcad at once."""
-
-    def __init__(self, path):
-        self.path = path
-        self.handle = None
-
-    def __enter__(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self.handle = open(self.path, "a+b")
-        try:
-            import fcntl
-
-            fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
-        except ImportError:  # Windows
-            import msvcrt
-
-            self.handle.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_LOCK, 1)
-                    break
-                except OSError:
-                    continue
-        return self
-
-    def __exit__(self, *exc):
-        try:
-            try:
-                import fcntl
-
-                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-            except ImportError:
-                import msvcrt
-
-                self.handle.seek(0)
-                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
-        finally:
-            self.handle.close()
-
-
-def cargo():
-    """The 'cargo' to build with, or None."""
-    found = _find("cargo")
-    return found[0] if found else None
-
-
-def compile_into(root):
-    """Build the pinned release into 'root' (its program at 'root/bin/mucad') and return the program's path.
-
-    Built beside 'root' and moved into place in one rename, under a lock, so
-    that two parts built at once never see half a build: the second waits for
-    the first, and finds its program.
-    """
-    program = _built(root)
-    with _Lock(root + ".lock"):
-        if os.path.isfile(program) and version_of(program) == VERSION:
-            return program
-        tool = cargo()
-        if tool is None:
-            raise MissingProgram(
-                "µcad %s is not installed, and there is no cargo to build it with: %s" % (VERSION, install_hint())
+        unpacked = os.path.join(staging, "unpacked")
+        _unpack(archive, unpacked)
+        payload = os.path.join(staging, "payload")
+        os.makedirs(payload)
+        for root, _dirs, files in os.walk(unpacked):
+            if program in files:
+                shutil.move(os.path.join(root, program), os.path.join(payload, program))
+                break
+        else:
+            raise RuntimeError("%s holds no %s" % (name, program))
+        os.chmod(os.path.join(payload, program), 0o755)
+        said = version_of(os.path.join(payload, program))
+        if said != VERSION:
+            raise RuntimeError(
+                "the %s in %s says it is µcad %s, not %s; refusing to run it" % (program, name, said, VERSION)
             )
-        sys.stderr.write("Building µcad %s with cargo, once, into %s: this takes a few minutes\n" % (VERSION, root))
-        staging = tempfile.mkdtemp(prefix=".build-", dir=os.path.dirname(root))
+
         try:
-            command = [tool, "install", CRATE, "--version", "=" + VERSION, "--locked", "--root", staging]
-            environment_ = {**os.environ, "CARGO_TARGET_DIR": os.path.join(staging, "target")}
-            result = subprocess.run(command, capture_output=True, text=True, check=False, env=environment_)
-            if result.returncode != 0:
-                lines = (result.stderr or result.stdout or "").strip().splitlines()
-                raise MissingProgram(
-                    "cargo could not build µcad %s (%s); %s"
-                    % (VERSION, lines[-1] if lines else "exit %d" % result.returncode, install_hint())
-                )
-            shutil.rmtree(os.path.join(staging, "target"), ignore_errors=True)
-            if os.path.isdir(root):
-                shutil.rmtree(root)  # a build of something else, which the version check refused
-            os.replace(staging, root)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-    if version_of(program) != VERSION:
-        raise MissingProgram("cargo built a 'mucad' that is not %s: %s" % (VERSION, program))
-    return program
-
-
-def install(directory):
-    """Build the pinned release and put its program into 'directory', whatever the PATH holds; return its path."""
-    with tempfile.TemporaryDirectory(prefix="mucad-") as scratch:
-        program = compile_into(build_root(scratch))
-        os.makedirs(directory, exist_ok=True)
-        target = os.path.join(directory, PROGRAM + _suffix())
-        shutil.copyfile(program, target)
-        os.chmod(target, 0o755)
-    return target
-
-
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 mucad_tool.py <directory>")
-    print(install(os.path.abspath(sys.argv[1])))
+            os.replace(payload, directory)
+        except OSError:
+            if not os.path.isfile(exe):
+                raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return exe

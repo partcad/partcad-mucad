@@ -1,18 +1,19 @@
 # µcad for PartCAD: parts written in µcad (https://mucad.org), the declarative
 # CAD programming language, compiled by µcad's own compiler.
 #
-# Everything here runs µcad's command line tool, `mucad`, at the release
-# `mucad_tool.py` pins. It is found on the PATH or in cargo's `bin` directory,
-# or built on first use with the machine's cargo -- µcad publishes no build of
-# its command line tool -- into this package's cache directory, and kept there.
-# A machine with neither has to install it: `cargo install mucad --version 0.7.0
-# --locked`.
+# Everything here runs µcad's command line tool, `mucad`, as this repository
+# builds it. µcad publishes no build of its command line tool, so the release
+# workflow builds one for every platform PartCAD runs on, and `mucad_tool.py`
+# downloads the release it pins into this package's cache directory on first
+# use, verified against its checksum. A `mucad` the machine has installed is
+# never run.
 #
 # Needs a PartCAD whose partTypes take the files a script read
 # (`reportsDependencies`, 0.9.11), which is also the first to have everything
 # else this uses: `extension:` handing a script its file and cache directory
-# (0.8.228), colours in a script's `cmf` (0.8.280) and `requireSolid` (0.8.287). An older PartCAD refuses the package with
-# "Incompatible PartCAD version!" rather than reading every part as a failure.
+# (0.8.228), colours in a script's `cmf` (0.8.280) and `requireSolid`
+# (0.8.287). An older PartCAD refuses the package with "Incompatible PartCAD
+# version!" rather than reading every part as a failure.
 partcad: ">=0.9.11"
 
 name: //pub/feature/cad/mucad

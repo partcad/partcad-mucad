@@ -16,15 +16,12 @@ says so, and an older PartCAD refuses the package rather than failing every part
 
 ## Using it
 
-Until it has a repository of its own, a workspace imports it from PartCAD's:
-
 ```yaml
 dependencies:
   mucad:
     type: git
-    url: https://github.com/partcad/partcad
-    track: devel
-    relPath: incubator/partcad-mucad
+    url: https://github.com/partcad/partcad-mucad
+    track: main
 
 parts:
   plate:
@@ -107,78 +104,89 @@ it does. Modules of a µcad library outside the package (`use` of an installed l
 
 ## Where µcad comes from
 
-µcad is a Rust program and its project publishes no build of its command line tool, only of the desktop
-application, so there is nothing to download: the way to it is `cargo install`. `mucad_tool.py` pins the release
-this package is written against (0.7.0) and uses, in order of preference:
+µcad is a Rust program, and its project publishes no build of its command line tool -- only of its desktop
+application. So this repository builds one, and every part runs that build and nothing else:
 
-1. a `mucad` on the `PATH`, or in cargo's own `bin` directory (`$CARGO_HOME/bin`, `~/.cargo/bin`, which a
-   sandbox's `PATH` may not reach) -- **if** it says it is the pinned release;
-2. the pinned release, built by an earlier part into this package's cache directory;
-3. the pinned release, built now with the machine's `cargo`, into that directory: once, with the crate's own
-   `Cargo.lock` (`--locked`), under a lock so that two parts never build it at once.
+* [`.github/workflows/release.yml`](.github/workflows/release.yml) builds µcad's command line tool for Linux
+  (x86_64 and aarch64), macOS (Apple silicon and Intel) and Windows (x86_64), and publishes it as a release of this
+  repository, `mucad-<version>-<build>`;
+* [`mucad_tool.py`](mucad_tool.py) pins one release -- µcad's version, which build of it, and the SHA-256 of each
+  platform's archive -- and on the first part downloads this machine's archive into the package's cache directory,
+  checks it against its checksum before unpacking it and the program's own `--version` after, and keeps it there.
 
-A `mucad` of another release is passed over rather than used, because the pin is what the parts are keyed by: the
-same source compiled by another release is other geometry under the same cache key.
+A `mucad` the machine has installed is never used, whatever its version: not on the `PATH`, not in cargo's `bin`.
+The pinned build is what the parts are keyed by, and a program PartCAD did not choose would make the same source
+into other geometry under the same cache key. On a platform the release has no build for, a part fails, naming the
+platforms that have one.
 
-**Install it before the first part**, rather than leaving it to the third case:
+The download is about 7 MB, once per machine and platform. In PartCAD's `docker` sandbox it happens in the
+container, which reaches GitHub for it the first time; the cache directory is PartCAD's, mounted into the
+container, so it is kept like any other. The first `mucad export` on a machine also installs µcad's standard
+library, which the program carries, into its configuration directory (`~/.config/mucad` on Linux).
 
-```shell
-cargo install mucad --version 0.7.0 --locked
-```
+### How a release is built
 
-That takes a few minutes (two and a half on four cores), and cargo comes from [rustup](https://rustup.rs). Building
-it on demand works too, but PartCAD's client gives up on a daemon that has been silent for five minutes, and a
-build on a slow machine can take longer than that, failing the part that asked for it. The first `mucad export` on a machine also installs µcad's standard library into `~/.config/mucad`, which
-takes a moment.
+[`ci/build.py`](ci/build.py) does each step, in the workflow and by hand alike:
 
-`python3 mucad_tool.py <directory>` builds the pinned release and puts its program in `<directory>`, whatever
-the `PATH` holds -- which is how an image would come to carry it.
+1. **The source.** µcad's `mucad` crate as crates.io publishes it, checked against the checksum crates.io's index
+   records for it; every crate its lock file names, vendored beside it (`cargo vendor --locked`); µcad's licence,
+   the licence of every vendored crate (`THIRD-PARTY-LICENSES.txt`) and how to build it (`BUILDING.md`). That is
+   `mucad-<version>-<build>-source.tar.gz`, about 45 MB.
+2. **Each platform**, on a runner of its own kind: that archive unpacked and built offline, to the lock file, with
+   the one Rust toolchain `ci/build.py` pins (`cargo build --release --frozen`); the program tried on the models in
+   `tests/` -- its version, a cube's size, three parts' colours, a sketch refused -- and packed with its licences.
+   Linux is built on Ubuntu 22.04, so the program needs no newer glibc than 2.35; macOS for 11 and newer; and
+   Windows with its C runtime linked in, so that it needs no Visual C++ runtime installed.
+3. **The release**, once every platform has passed: the archives, the source archive, and `SHA256SUMS.txt`. A
+   platform that fails holds the release back rather than being left out of it; re-run the failed job and the
+   release follows.
 
-### PartCAD's `docker` sandbox
+So every program in a release is built from the source archive published beside it.
 
-Where a Docker daemon answers, PartCAD's default Python sandbox is a container, and a `mucad` on this machine is
-not in it. The container has no `cargo` either, so the part then fails with the install hint. Until this package
-publishes an image of its own (see [Before it moves out](#before-it-moves-out)), run its parts in the `conda` or
-`venv` sandbox, with `mucad` installed on the machine:
+### Releasing
 
-```shell
-PC_PYTHON_SANDBOX=venv pc inspect :plate
-```
+A release is two commits to `main`, so that `main` never pins a release that is not out yet:
 
-or `pythonSandbox: venv` in `~/.partcad/config.yaml`.
+1. **The build.** Change `VERSION` in `ci/build.py` for another µcad, or raise `BUILD` to build the same µcad
+   again (another Rust, a change to how it is built). The release workflow sees a build with no release, builds
+   every platform and publishes `mucad-<version>-<build>`; the scripts go on downloading the previous one
+   meanwhile. A pull request that changes `ci/` builds and tries every platform without publishing anything.
+2. **The scripts.** Once it is out, move `mucad_tool.py` to it from its checksums, raise `CACHE_VERSION` in
+   `mucad_part.py` (every part built by the previous release is stale), and run the tests:
+
+   ```shell
+   gh release download mucad-<version>-<build> --repo partcad/partcad-mucad -p SHA256SUMS.txt
+   python ci/build.py pin SHA256SUMS.txt
+   ```
+
+µcad is young, and its language changes between releases: read its changelog for what the `.mu` files in `tests/`
+and the GLB files it writes (`mucad_mesh.py`) depend on. Each platform's tryout compiles three of those files, so
+a pull request moving `VERSION` shows on every platform whether they still compile into what they did. If µcad's
+licence changes, replace [`ci/mucad-LICENSE.txt`](ci/mucad-LICENSE.txt) with the one at its new tag.
 
 ## Tests
 
 ```shell
-cd incubator/partcad-mucad
-pytest -m "not slow"       # the source, mesh and tool logic, and 'mucad' itself where it is installed
-pytest -m slow             # parts built by PartCAD, from 'tests/partcad.yaml'
+pip install pytest numpy               # the scripts, the release, and the pinned build
+pip install "partcad>=0.9.11"          # parts built through PartCAD as well
+pytest -m "not slow"                   # without building a part
+pytest                                 # everything
 ```
 
-They need PartCAD (its OpenCASCADE bindings, for the mesh tests that make shapes) in the Python running them --
-from a PartCAD checkout, `../../.venv/bin/python -m pytest`. The tests that compile µcad skip where `mucad` 0.7.0
-is not installed. `tests/` is a PartCAD package of its own, importing this one through a `local` dependency, and
-its `.pcignore` keeps it out of this package's tree.
-
-## Updating µcad
-
-Move `VERSION` in `mucad_tool.py`, raise `CACHE_VERSION` in `mucad_part.py` with it (every part built by the old
-release is stale), and run the tests with the new release installed. µcad is young and its language changes
-between releases: read its changelog for what the `.mu` files in `tests/` and the GLB it writes (`mucad_mesh.py`)
-depend on.
-
-## Before it moves out
-
-The package is incubated in PartCAD's repository; to have one of its own, as `partcad/partcad-mucad`, it needs:
-
-* a `LICENSE` (Apache 2.0, as the scripts say) and a `.gitignore` for `__pycache__/` and `.cache/`;
-* a CI job running its tests with `mucad` installed;
-* an image that carries `mucad`, as the SolidCraft plugin publishes one, for PartCAD's `docker` sandbox -- or
-  builds of `mucad` of its own to download, since µcad publishes none;
-* and then an entry in the index's `feature/cad/partcad.yaml`, as `//pub/feature/cad/mucad`.
+The tests that compile µcad download the pinned build into `.cache/` beside this file, and skip on a platform the
+release has no build for; the ones that need OpenCASCADE or PartCAD skip without them, and the ones that build a
+part through PartCAD are marked `slow`. `tests/` is a PartCAD package of its own, importing this one through a
+`local` dependency, and its `.pcignore` keeps it out of this package's tree.
+[`.github/workflows/test.yml`](.github/workflows/test.yml) runs them on every platform the release covers, and
+through PartCAD in its `venv` and `docker` sandboxes, nightly too, against PartCAD's development branch.
 
 ## Licences
 
-This package is Apache 2.0. µcad's compiler and command line tool are AGPL-3.0 and its standard library MIT; this
-package does not carry or link either -- it runs the `mucad` program the machine has, or builds it from crates.io
-with the machine's cargo.
+This package is Apache 2.0 ([`LICENSE.txt`](LICENSE.txt)), and its scripts run µcad's program rather than link it.
+
+µcad is free software under the GNU Affero General Public License, version 3 or later
+([`ci/mucad-LICENSE.txt`](ci/mucad-LICENSE.txt), from its repository), and the crates it is built from are under
+their own licences. The programs this repository's releases publish are µcad's: each archive carries µcad's
+licence, the licences of the crates compiled into it, and a README naming the source it was built from -- the
+release's source archive, published beside it, which holds µcad's crate and every crate it needs exactly as
+crates.io publishes them, and builds the program again with nothing but Rust.

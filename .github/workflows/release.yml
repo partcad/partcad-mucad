@@ -1,0 +1,191 @@
+# A release of µcad's command line tool, as this repository builds it for
+# PartCAD: an archive for every platform PartCAD runs on, the source archive
+# every one of them is built from, and the checksums `mucad_tool.py` verifies a
+# download against.
+#
+# A release is one build of one µcad version, as `ci/build.py` names it
+# (`VERSION`, `BUILD`), published as `mucad-<version>-<build>`, tag included.
+# A push to main whose build has no release yet builds and publishes it; every
+# other push to main is a check that takes seconds. A pull request that changes
+# how the programs are built or tried builds them all and publishes nothing.
+#
+# It is published only once every platform has built and passed its tryout,
+# so a release has every platform or does not exist: re-run a failed job, and
+# the release follows. The scripts move to it in a commit of their own
+# (`python ci/build.py pin SHA256SUMS.txt`; see README.md, "Releasing").
+name: Release
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "ci/**"
+      - ".github/workflows/release.yml"
+      - "mucad_tool.py"
+      - "mucad_mesh.py"
+      - "tests/*.mu"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  plan:
+    name: "What to build"
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      rust: ${{ steps.plan.outputs.rust }}
+      build: ${{ steps.released.outputs.build }}
+      publish: ${{ steps.released.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: The release ci/build.py builds
+        id: plan
+        run: python ci/build.py plan | tee -a "${GITHUB_OUTPUT}"
+      - name: Whether it is out
+        id: released
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          if [ "${EVENT}" = "pull_request" ] || [ "${REF}" != "refs/heads/main" ]; then
+            echo "Not main: building ${TAG} to see that it builds, and publishing nothing."
+            echo "build=true" >> "${GITHUB_OUTPUT}"
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+          elif gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "${TAG} is out; nothing to build."
+            echo "build=false" >> "${GITHUB_OUTPUT}"
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "${TAG} is not out yet: building and publishing it."
+            echo "build=true" >> "${GITHUB_OUTPUT}"
+            echo "publish=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  source:
+    name: "The source"
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.plan.outputs.rust }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: µcad's crate and every crate it needs, in one archive
+        run: python ci/build.py source dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: dist/${{ needs.plan.outputs.tag }}-source.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: "Build (${{ matrix.target }})"
+    needs: [plan, source]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux on the oldest runner there is, so that the program needs no
+          # newer glibc than 2.35: the Debian of PartCAD's sandbox image has
+          # it, as do most distributions.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          # Each Mac on a runner of its own kind, so that its program is tried
+          # where it runs rather than only built there.
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.plan.outputs.rust }}
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      # What trying the program reads its models back with (mucad_mesh.py).
+      - run: python -m pip install numpy
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: dist
+      - name: Build, try and pack
+        shell: bash
+        env:
+          # Short paths: the source archive's longest is 181 characters, and
+          # Windows' default temporary directory is deep.
+          TMPDIR: ${{ runner.temp }}
+        run: python ci/build.py build "dist/${TAG}-source.tar.gz" "${{ matrix.target }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/${{ needs.plan.outputs.tag }}-${{ matrix.target }}.tar.gz
+            dist/${{ needs.plan.outputs.tag }}-${{ matrix.target }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: "Publish the release"
+    needs: [plan, source, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 ci/build.py notes dist/SHA256SUMS.txt > "${RUNNER_TEMP}/notes.md"
+          # The tag is made here, at the commit that was built.
+          gh release create "${TAG}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${TAG}" \
+            --notes-file "${RUNNER_TEMP}/notes.md"

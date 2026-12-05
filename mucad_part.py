@@ -30,7 +30,8 @@ default of 0.25 mm ('200%' is twice as fine). Unset, the file's own
 editing one builds the part again.
 
 Run by PartCAD's partType wrapper with 'request["path"]' set to the part's
-file and 'request["cache_dir"]' to where 'mucad' is built if it has to be.
+file and 'request["cache_dir"]' to where this package's build of 'mucad' is
+downloaded to on first use.
 """
 
 import os
@@ -126,7 +127,7 @@ def said(text, replacements=()):
 
 
 def export(cli, source, target, asked_resolution=None, replacements=()):
-    """Compile 'source' into the GLB file 'target'; return what µcad warned of, and raise with what it said if it failed."""
+    """Compile 'source' into the GLB file 'target': what µcad warned of, or an error saying what it said."""
     import mucad_tool
 
     command = [cli, "export", source, target]

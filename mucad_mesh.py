@@ -291,7 +291,7 @@ def signed_volume(points, triangles):
 
 
 def inside(point, points, triangles):
-    """Whether 'point' is inside the closed surface 'triangles': a ray from it crosses the surface an odd number of times."""
+    """Whether 'point' is inside the closed surface 'triangles': a ray from it crosses it an odd number of times."""
     # A direction no edge of a model built on a grid lies along.
     direction = np.array([0.5773502691896258, 0.5773502691896258 * 1.0000001, 0.5773502691896258 * 0.9999998])
     a = points[triangles[:, 0]]

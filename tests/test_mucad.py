@@ -9,12 +9,13 @@ Three kinds of test, and the split is what a contributor can run where:
 
 * The scripts' own logic -- what a source's top-level values are and how a
   parameter is spelled over one, which files a source loads, what a GLB file
-  µcad writes holds and which bodies its triangles bound, which 'mucad' is run
-  and when it is built -- needs the standard library, numpy and pytest. It is
-  checked offline.
-* Compiling a model needs 'mucad' itself, at the release 'mucad_tool.py' pins,
-  on the PATH or in cargo's 'bin' directory (`cargo install mucad --version
-  0.7.0 --locked`), and OCP. Those tests skip without them.
+  µcad writes holds and which bodies its triangles bound, how the pinned build
+  of 'mucad' is downloaded and checked -- needs the standard library, numpy and
+  pytest. It is checked offline.
+* Compiling a model needs 'mucad' itself: the build 'mucad_tool.py' pins,
+  downloaded into this package's '.cache/' on first use, and OCP for the parts
+  it makes. Those tests skip where the pinned release has no build for the
+  machine, or OCP is not installed.
 * Everything else needs PartCAD: the package beside this file imports the
   plugin and declares parts written in µcad. Those tests are skipped where
   PartCAD is not installed, and the ones that build a part are marked 'slow':
@@ -24,14 +25,19 @@ Run them with `pytest`; `pytest -m "not slow"` for the quick ones only.
 """
 
 import asyncio
+import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
-import shutil
+import re
 import stat
 import struct
 import sys
+import tarfile
+import urllib.error
+import zipfile
 
 import pytest
 
@@ -485,80 +491,180 @@ def test_a_part_is_its_bodies_in_their_colours(mesh):
 # Which 'mucad' is run                                                        #
 # --------------------------------------------------------------------------- #
 
-posix_only = pytest.mark.skipif(os.name == "nt", reason="fakes the programs with shell scripts")
+LINUX = "x86_64-unknown-linux-gnu"
+WINDOWS = "x86_64-pc-windows-msvc"
 
 
-def _program(path, text):
-    path.write_text("#!/bin/sh\n" + text, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IEXEC)
-    return path
-
-
-# What the fake programs below run, found before the PATH is emptied.
-MKDIR = shutil.which("mkdir") or "/bin/mkdir"
-CHMOD = shutil.which("chmod") or "/bin/chmod"
+def _archive(tool, target, says="mucad 0.7.0", program=None):
+    """A release archive laid out as 'ci/build.py' packs one: a directory with the program and its licences."""
+    windows = "-windows-" in target
+    program = program or ("mucad.exe" if windows else "mucad")
+    top = "%s-%s/" % (tool.release(), target)
+    files = [(program, '#!/bin/sh\necho "%s"\n' % says, 0o755), ("LICENSE", "GNU AFFERO GENERAL PUBLIC LICENSE", 0o644)]
+    out = io.BytesIO()
+    if windows:
+        with zipfile.ZipFile(out, "w") as z:
+            for name, text, _mode in files:
+                z.writestr(top + name, text)
+    else:
+        with tarfile.open(fileobj=out, mode="w:gz") as archive:
+            for name, text, mode in files:
+                data = text.encode("utf-8")
+                info = tarfile.TarInfo(top + name)
+                info.size, info.mode = len(data), mode
+                archive.addfile(info, io.BytesIO(data))
+    return out.getvalue()
 
 
 @pytest.fixture
-def machine(tmp_path, monkeypatch):
-    """An empty PATH, home and cargo home, for 'mucad_tool' to look in."""
-    path = tmp_path / "path"
-    path.mkdir()
-    monkeypatch.setenv("PATH", str(path))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
-    monkeypatch.delenv("CARGO_HOME", raising=False)
-    return path
+def serve(tool, monkeypatch):
+    """Make the pinned release hold 'archive' for 'target', and this machine that target; record what is fetched.
+
+    What a program in an archive says it is, is read from its text rather than
+    by running it, so that these run on every machine alike.
+    """
+    fetched = []
+    monkeypatch.setattr(tool, "CHECKSUMS", {})
+    monkeypatch.setattr(tool, "FIRST_WAIT", 0)
+    monkeypatch.setattr(tool, "version_of", lambda path: re.search(r"mucad (\S+?)\"", open(path).read()).group(1))
+
+    def served(archive, target=LINUX, checksum=None):
+        system = {LINUX: ("linux", "x86_64"), WINDOWS: ("windows", "x86_64")}[target]
+        monkeypatch.setattr(tool, "host", lambda: system)
+        tool.CHECKSUMS[target] = checksum or hashlib.sha256(archive).hexdigest()
+
+        def urlopen(url, timeout=None):
+            fetched.append(url)
+            return io.BytesIO(archive)
+
+        monkeypatch.setattr(tool.urllib.request, "urlopen", urlopen)
+        return fetched
+
+    return served
 
 
-@posix_only
-def test_a_mucad_on_the_path_is_used_if_it_is_the_pinned_release(tool, machine, tmp_path):
-    _program(machine / "mucad", 'echo "mucad %s"\n' % tool.VERSION)
-    assert tool.executable(str(tmp_path / "cache"), build=False) == str(machine / "mucad")
-
-
-@posix_only
-def test_another_release_is_passed_over_for_one_in_cargo_s_bin(tool, machine, tmp_path):
-    _program(machine / "mucad", 'echo "mucad 0.6.3"\n')
-    cargo_bin = tmp_path / "home" / ".cargo" / "bin"
-    cargo_bin.mkdir(parents=True)
-    _program(cargo_bin / "mucad", 'echo "mucad %s"\n' % tool.VERSION)
-    assert tool.executable(str(tmp_path / "cache"), build=False) == str(cargo_bin / "mucad")
-
-
-@posix_only
-def test_without_one_and_without_cargo_the_part_says_how_to_install_it(tool, machine, tmp_path):
-    with pytest.raises(tool.MissingProgram, match="cargo install mucad --version %s --locked" % tool.VERSION):
-        tool.executable(str(tmp_path / "cache"))
-
-
-@posix_only
-def test_the_pinned_release_is_built_with_cargo_once(tool, machine, tmp_path):
-    log = tmp_path / "cargo.log"
-    # A cargo that "builds" a mucad at '--root', and says what it was asked.
-    _program(
-        machine / "cargo",
-        'echo "$@" >> %s\n'
-        'while [ "$1" != "--root" ]; do shift; done\n'
-        '%s -p "$2/bin"\n'
-        'printf \'#!/bin/sh\\necho "mucad %s"\\n\' > "$2/bin/mucad"\n'
-        '%s +x "$2/bin/mucad"\n' % (log, MKDIR, tool.VERSION, CHMOD),
+def test_the_pinned_build_is_downloaded_once_into_the_cache(tool, serve, tmp_path):
+    archive = _archive(tool, LINUX)
+    fetched = serve(archive)
+    exe = tool.executable(str(tmp_path))
+    assert exe == str(tmp_path / "mucad" / tool.release() / LINUX / "mucad")
+    assert "mucad 0.7.0" in open(exe).read() and os.access(exe, os.X_OK)
+    assert tool.executable(str(tmp_path)) == exe
+    assert fetched == [tool.release_url() + tool.asset(LINUX)]
+    assert fetched[0] == "https://github.com/partcad/partcad-mucad/releases/download/%s/%s-%s.tar.gz" % (
+        tool.release(),
+        tool.release(),
+        LINUX,
     )
-    cache = str(tmp_path / "cache")
-    built = tool.executable(cache)
-    assert built == os.path.join(tool.build_root(cache), "bin", "mucad")
-    assert tool.executable(cache) == built
-    asked = log.read_text(encoding="utf-8").splitlines()
-    assert len(asked) == 1
-    assert asked[0].startswith("install mucad --version =%s --locked --root " % tool.VERSION)
 
 
-@posix_only
-def test_a_failed_build_says_why(tool, machine, tmp_path):
-    _program(machine / "cargo", "echo 'error: linker `cc` not found' >&2\nexit 101\n")
-    with pytest.raises(tool.MissingProgram, match="linker `cc` not found"):
-        tool.executable(str(tmp_path / "cache"))
-    assert not os.path.exists(tool.build_root(str(tmp_path / "cache")))
+def test_a_windows_build_is_a_zip(tool, serve, tmp_path):
+    serve(_archive(tool, WINDOWS), target=WINDOWS)
+    exe = tool.executable(str(tmp_path))
+    assert exe == str(tmp_path / "mucad" / tool.release() / WINDOWS / "mucad.exe")
+    assert tool.asset(WINDOWS).endswith(".zip")
+
+
+def test_a_mucad_the_machine_has_is_never_used(tool, serve, tmp_path, monkeypatch):
+    installed = tmp_path / "bin"
+    (installed / ".cargo" / "bin").mkdir(parents=True)
+    for directory in (installed, installed / ".cargo" / "bin"):
+        (directory / "mucad").write_text('#!/bin/sh\necho "mucad %s"\n' % tool.VERSION, encoding="utf-8")
+        (directory / "mucad").chmod(0o755)
+    monkeypatch.setenv("PATH", str(installed) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("HOME", str(installed))
+    monkeypatch.setenv("CARGO_HOME", str(installed / ".cargo"))
+    fetched = serve(_archive(tool, LINUX))
+    cache = tmp_path / "cache"
+    assert tool.executable(str(cache)) == str(cache / "mucad" / tool.release() / LINUX / "mucad")
+    assert len(fetched) == 1
+
+
+def _left_behind(tool, cache):
+    """What a failed download left in 'cache': nothing, if it cleaned up after itself."""
+    release = cache / "mucad" / tool.release()
+    return sorted(os.listdir(release)) if release.exists() else []
+
+
+def test_an_archive_that_is_not_the_published_one_is_refused(tool, serve, tmp_path):
+    serve(_archive(tool, LINUX), checksum="0" * 64)
+    with pytest.raises(RuntimeError, match="does not match its published checksum"):
+        tool.executable(str(tmp_path))
+    assert _left_behind(tool, tmp_path) == []
+
+
+def test_a_build_of_another_version_is_refused(tool, serve, tmp_path):
+    serve(_archive(tool, LINUX, says="mucad 0.6.3"))
+    with pytest.raises(RuntimeError, match="says it is µcad 0.6.3, not %s" % re.escape(tool.VERSION)):
+        tool.executable(str(tmp_path))
+    assert _left_behind(tool, tmp_path) == []
+
+
+def test_an_archive_without_the_program_is_refused(tool, serve, tmp_path):
+    serve(_archive(tool, LINUX, program="microcad"))
+    with pytest.raises(RuntimeError, match="holds no mucad"):
+        tool.executable(str(tmp_path))
+    assert _left_behind(tool, tmp_path) == []
+
+
+def test_a_download_is_tried_again_while_the_failure_passes(tool, serve, tmp_path, monkeypatch):
+    archive = _archive(tool, LINUX)
+    serve(archive)
+    answers = [urllib.error.HTTPError("u", 503, "Service Unavailable", {}, None), ConnectionResetError(), archive]
+
+    def urlopen(url, timeout=None):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer)
+
+    monkeypatch.setattr(tool.urllib.request, "urlopen", urlopen)
+    assert os.path.isfile(tool.executable(str(tmp_path)))
+    assert answers == []
+
+
+def test_a_download_that_is_not_there_is_not_tried_again(tool, serve, tmp_path, monkeypatch):
+    serve(_archive(tool, LINUX))
+    tried = []
+
+    def urlopen(url, timeout=None):
+        tried.append(url)
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(tool.urllib.request, "urlopen", urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        tool.executable(str(tmp_path))
+    assert len(tried) == 1
+
+
+def test_a_machine_without_a_build_says_which_have_one(tool, serve, monkeypatch):
+    serve(_archive(tool, LINUX))
+    monkeypatch.setattr(tool, "host", lambda: ("freebsd", "x86_64"))
+    with pytest.raises(RuntimeError, match="no build of µcad .* for freebsd/x86_64; it has builds for linux/x86_64$"):
+        tool.executable()
+
+
+def test_a_release_is_pinned_for_every_target_or_none(tool):
+    assert not tool.CHECKSUMS or sorted(tool.CHECKSUMS) == sorted(tool.TARGETS.values())
+    for target, sha256 in tool.CHECKSUMS.items():
+        assert re.fullmatch(r"[0-9a-f]{64}", sha256), target
+
+
+def test_the_release_workflow_builds_every_target(tool):
+    with open(os.path.join(PLUGIN, ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+        built = re.findall(r"target: ([\w-]+)", f.read())
+    assert sorted(built) == sorted(tool.TARGETS.values())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs a shell script as the program")
+def test_what_the_program_says_it_is_is_its_version(tool, tmp_path):
+    program = tmp_path / "mucad"
+    program.write_text('#!/bin/sh\necho "mucad 0.7.0"\n', encoding="utf-8")
+    program.chmod(program.stat().st_mode | stat.S_IEXEC)
+    assert tool.version_of(str(program)) == "0.7.0"
+    program.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    assert tool.version_of(str(program)) is None
+    assert tool.version_of(str(tmp_path / "missing")) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -567,10 +673,10 @@ def test_a_failed_build_says_why(tool, machine, tmp_path):
 
 
 def _mucad(tool):
-    try:
-        return tool.executable(build=False)
-    except tool.MissingProgram:
-        pytest.skip("µcad %s is not installed" % tool.VERSION)
+    """The pinned build, downloaded into this package's own cache, where the release has one for this machine."""
+    if tool.TARGETS.get(tool.host()) not in tool.CHECKSUMS:
+        pytest.skip("the pinned release has no build of µcad %s for %s/%s" % ((tool.VERSION,) + tool.host()))
+    return tool.executable()
 
 
 def test_a_model_is_compiled_into_its_parts(part, tool):
