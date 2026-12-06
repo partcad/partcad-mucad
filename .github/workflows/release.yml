@@ -1,7 +1,8 @@
 # A release of µcad's command line tool, as this repository builds it for
-# PartCAD: an archive for every platform PartCAD runs on, the source archive
-# every one of them is built from, and the checksums `mucad_tool.py` verifies a
-# download against.
+# PartCAD: an archive for each platform `mucad_tool.py` names in TARGETS -- Linux
+# (x86_64, aarch64), macOS (Apple silicon, Intel) and Windows (x86_64) -- the
+# source archive every one of them is built from, and the checksums
+# `mucad_tool.py` verifies a download against.
 #
 # A release is one build of one µcad version, as `ci/build.py` names it
 # (`VERSION`, `BUILD`), published as `mucad-<version>-<build>`, tag included.

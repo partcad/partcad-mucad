@@ -3,10 +3,11 @@
 #
 # Everything here runs µcad's command line tool, `mucad`, as this repository
 # builds it. µcad publishes no build of its command line tool, so the release
-# workflow builds one for every platform PartCAD runs on, and `mucad_tool.py`
-# downloads the release it pins into this package's cache directory on first
-# use, verified against its checksum. A `mucad` the machine has installed is
-# never run.
+# workflow builds one for Linux (x86_64, aarch64), macOS (Apple silicon, Intel)
+# and Windows (x86_64), and `mucad_tool.py` downloads the release it pins into
+# this package's cache directory on first use, verified against its checksum. A
+# `mucad` the machine has installed is never run; on any other platform a part
+# fails, saying which platforms the release has builds for.
 #
 # Needs a PartCAD whose partTypes take the files a script read
 # (`reportsDependencies`, 0.9.11), which is also the first to have everything

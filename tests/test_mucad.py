@@ -37,6 +37,7 @@ import struct
 import sys
 import tarfile
 import urllib.error
+import uuid
 import zipfile
 
 import pytest
@@ -244,10 +245,15 @@ def test_the_dependencies_are_every_module_and_every_one_missing(source, tmp_pat
     (tmp_path / "box" / "hinge").mkdir()
     (tmp_path / "box" / "hinge" / "pin.mu").write_text("// the pin\n", encoding="utf-8")
     found = source.dependencies(str(tmp_path / "box.mu"))
-    assert found == [
-        str(tmp_path / "box" / "lid" / "mod.mu"),
-        str(tmp_path / "box" / "hinge.mu"),
-        str(tmp_path / "box" / "missing.mu"),
+
+    def looked(module, up_to):
+        return source.module_candidates(str(tmp_path / "box.mu"), module)[: up_to + 1]
+
+    # Each module as every place µcad looks for it, up to the file it finds:
+    # one appearing where µcad looks first is the module from then on.
+    assert looked("lid", 4)[-1] == str(tmp_path / "box" / "lid" / "mod.mu")
+    assert looked("missing", 7)[-1] == str(tmp_path / "box" / "missing" / "mod.ucad")
+    assert found == looked("lid", 4) + looked("hinge", 0) + looked("missing", 7) + [
         str(tmp_path / "box" / "hinge" / "pin.mu"),
     ]
 
@@ -794,6 +800,31 @@ def test_the_holes_come_from_the_module(ctx):
     holes = 40 * 20 * 5 - plate["volume"]
     assert holes == pytest.approx(2 * math.pi * 9 * 5, rel=0.05)
     assert 60 * 20 * 5 - wider["volume"] == pytest.approx(holes, rel=1e-6)
+
+
+@pytest.mark.slow
+def test_a_module_appearing_where_mucad_looks_first_builds_the_part_again(tmp_path):
+    """'box/lid/mod.mu' is the module until a 'box/lid.mu' appears, which µcad compiles instead from then on."""
+    pc = _partcad()
+    workspace = tmp_path / "workspace"
+    (workspace / "box" / "lid").mkdir(parents=True)
+    (workspace / "partcad.yaml").write_text(
+        "dependencies:\n  mucad:\n    type: local\n    path: %s\n"
+        "parts:\n  box:\n    type: mucad:mucad\n" % json.dumps(PLUGIN),
+        encoding="utf-8",
+    )
+    # PartCAD's cache is keyed on content: a model of its own, so that what
+    # another run left there cannot answer for it.
+    (workspace / "box.mu").write_text(
+        "// %s\nmod lid;\n\nstd::geo3d::Cube(lid::SIZE);\n" % uuid.uuid4(), encoding="utf-8"
+    )
+    (workspace / "box" / "lid" / "mod.mu").write_text("pub const SIZE = 10mm;\n", encoding="utf-8")
+    assert _measured(pc.Context(str(workspace)), ":box")["bbox"] == pytest.approx([-5] * 3 + [5] * 3, abs=1e-9)
+
+    # A fresh context, as the next run is: the part is looked up in the cache
+    # under the files the first build reported.
+    (workspace / "box" / "lid.mu").write_text("pub const SIZE = 20mm;\n", encoding="utf-8")
+    assert _measured(pc.Context(str(workspace)), ":box")["bbox"] == pytest.approx([-10] * 3 + [10] * 3, abs=1e-9)
 
 
 @pytest.mark.slow

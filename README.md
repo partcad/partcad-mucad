@@ -92,8 +92,11 @@ the part is read, not what it is.
 
 `mod gears;` in `gearbox.mu` loads `gearbox/gears.mu` (or `gearbox/gears/mod.mu`); in a `lib.mu`, it loads
 `gears.mu` beside it. Every file module a part's source loads, and every one those load, is reported to
-PartCAD as a file the part depends on, so editing one rebuilds the part -- as is one that is missing, so that adding
-it does. Modules of a µcad library outside the package (`use` of an installed library) are not followed.
+PartCAD as a file the part depends on, so editing one rebuilds the part. So is every place µcad looks for a module
+before the one it finds -- `gearbox/gears.mu` (and `.µcad`, `.mcad`, `.ucad`) ahead of `gearbox/gears/mod.mu` -- and
+every place for one it does not find, so that a file appearing at any of them, which µcad compiles from then on,
+rebuilds the part too. Modules of a µcad library outside the package (`use` of an installed library) are not
+followed.
 
 ### What fails, and how
 

@@ -498,8 +498,12 @@ def write(path, text):
 def dependencies(path):
     """The files a model's main file at 'path' loads, recursively, and the ones it looked for and did not find.
 
-    A module that is found is listed as its file; one that is not, as the first
-    place µcad looks for it, so that its appearing builds the part again.
+    A module is listed as every place µcad looks for it up to the file it
+    finds, in µcad's order, and as every place when it finds none. PartCAD keys
+    the part on each by its content, and on one that is not there as missing:
+    so the part is built again when the module's file changes, and when a file
+    appears where µcad looks first -- 'box/lid.mu' beside a 'box/lid/mod.mu'
+    -- and is the module from then on.
     """
     found = []
     seen = {os.path.abspath(path)}
@@ -513,11 +517,11 @@ def dependencies(path):
         for name in file_modules(text):
             candidates = module_candidates(current, name)
             hit = next((c for c in candidates if os.path.isfile(c)), None)
-            listed = hit or candidates[0]
-            if os.path.abspath(listed) in seen:
-                continue
-            seen.add(os.path.abspath(listed))
-            found.append(listed)
-            if hit:
-                pending.append(hit)
+            for candidate in candidates[: candidates.index(hit) + 1] if hit else candidates:
+                if os.path.abspath(candidate) in seen:
+                    continue
+                seen.add(os.path.abspath(candidate))
+                found.append(candidate)
+                if candidate == hit:
+                    pending.append(hit)
     return found

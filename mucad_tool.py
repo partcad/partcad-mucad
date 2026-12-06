@@ -8,8 +8,8 @@
 µcad (https://mucad.org; AGPL-3.0-or-later) is a Rust program rather than a
 Python package, so pip cannot install it into a sandbox, and its project
 publishes no build of the command line tool -- only of the desktop
-application. So this repository builds one, for every platform PartCAD runs
-on, and publishes it as a release of its own: '.github/workflows/release.yml'
+application. So this repository builds one, for each platform in TARGETS
+below, and publishes it as a release of its own: '.github/workflows/release.yml'
 runs 'ci/build.py', which builds each platform's program from one archive of
 µcad's source and every crate it needs, published beside the programs.
 

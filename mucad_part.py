@@ -26,8 +26,9 @@ default of 0.25 mm ('200%' is twice as fine). Unset, the file's own
 '#[resolution]' or µcad's default decides.
 
 **Files.** The file modules the source loads ('mod gears;' reads
-'<name>/gears.mu') are reported to PartCAD as the part's dependencies, so that
-editing one builds the part again.
+'<name>/gears.mu') are reported to PartCAD as the part's dependencies, with
+every place µcad looks for one before the file it finds, so that editing one,
+or a file appearing where µcad would take it instead, builds the part again.
 
 Run by PartCAD's partType wrapper with 'request["path"]' set to the part's
 file and 'request["cache_dir"]' to where this package's build of 'mucad' is
@@ -47,7 +48,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 # Raise with any change to what this produces -- here or in 'mucad_mesh.py' or
 # 'mucad_source.py' -- and with every move of the release 'mucad_tool.py' pins
 # (see PartCAD's 'code_version').
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 # What µcad says on its way that is no news about the model.
 _CHATTER = ("Installing µcad standard library", "Successfully installed µcad standard library", "Exported '")
